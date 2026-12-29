@@ -5,68 +5,121 @@
   <script>
     window.addEventListener('error', (e) => alert(e.message + ' (line ' + e.lineno + ')'));
 
-    let score = 0, audio;
-    const random = (min, max) => Math.random() * (max - min) + min;
-
-    // A spot anywhere around the player
-    function spot(min, max) {
-      const angle = random(0, Math.PI * 2), distance = random(min, max);
-      return { x: Math.sin(angle) * distance, z: Math.cos(angle) * distance };
-    }
-
-    function add(parent, tag, settings) {
-      const el = document.createElement(tag);
-      for (const key in settings) el.setAttribute(key, settings[key]);
-      parent.appendChild(el);
-    }
-
-    function beep() {
-      if (!audio) return;
-      const tone = audio.createOscillator(), volume = audio.createGain();
-      tone.frequency.setValueAtTime(880, audio.currentTime);
-      tone.frequency.exponentialRampToValueAtTime(220, audio.currentTime + 0.15);
-      volume.gain.setValueAtTime(0.2, audio.currentTime);
-      volume.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.15);
-      tone.connect(volume).connect(audio.destination);
-      tone.start();
-      tone.stop(audio.currentTime + 0.15);
-    }
-
-    // Builds the stars and trees
-    AFRAME.registerComponent('world', {
+    AFRAME.registerComponent('stickman', {
       init: function () {
-        for (let i = 0; i < 150; i++) {
-          const p = spot(10, 40);
-          add(this.el, 'a-sphere', { position: `${p.x} ${random(8, 30)} ${p.z}`, radius: 0.08,
-            'segments-width': 4, 'segments-height': 3, material: 'shader: flat; color: white' });
+        const T = AFRAME.THREE;
+        // x and height of each joint
+        this.start = [[0,1.75], [0,1.45], [0,0.95], [-0.3,1.25], [-0.5,1.0],
+                      [0.3,1.25], [0.5,1.0], [-0.15,0.5], [-0.25,0.06], [0.15,0.5], [0.25,0.06]];
+        this.points = this.start.map((s, i) => {
+          const radius = i === 0 ? 0.16 : 0.06;
+          const mesh = new T.Mesh(new T.SphereGeometry(radius, 16, 12),
+                                  new T.MeshStandardMaterial({ color: '#ffd166' }));
+          this.el.object3D.add(mesh);
+          return { pos: new T.Vector3(), prev: new T.Vector3(), radius, mesh, held: null };
+        });
+
+        const limbs = [[0,1], [1,2], [1,3], [3,4], [1,5], [5,6], [2,7], [7,8], [2,9], [9,10]];
+        this.reset();
+        // The last link is hidden and helps the neck stay straight
+        this.links = limbs.concat([[0,2]]).map(([a, b], i) => {
+          const A = this.points[a], B = this.points[b];
+          let mesh = null;
+          if (i < limbs.length) {
+            mesh = new T.Mesh(new T.CylinderGeometry(0.035, 0.035, 1, 8),
+                              new T.MeshStandardMaterial({ color: '#ffffff' }));
+            this.el.object3D.add(mesh);
+          }
+          return { A, B, mesh, length: A.pos.distanceTo(B.pos) };
+        });
+        this.up = new T.Vector3(0, 1, 0);
+        this.temp = new T.Vector3();
+      },
+
+      reset: function () {
+        this.points.forEach((p, i) => {
+          p.pos.set(this.start[i][0], this.start[i][1], -2);
+          p.prev.copy(p.pos);
+        });
+      },
+
+      tick: function (time, delta) {
+        const dt = Math.min(delta, 33) / 1000;
+        for (const p of this.points) {
+          if (p.held) {
+            p.prev.copy(p.pos);
+            p.held.ray.at(p.held.distance, p.pos);
+            p.pos.y = Math.max(p.pos.y, p.radius);
+            continue;
+          }
+          this.temp.subVectors(p.pos, p.prev).multiplyScalar(0.99);
+          p.prev.copy(p.pos);
+          p.pos.add(this.temp);
+          p.pos.y -= 9.8 * dt * dt;
         }
-        for (let i = 0; i < 60; i++) {
-          const p = spot(9, 20);
-          add(this.el, 'a-cone', { position: `${p.x} 2 ${p.z}`, height: 4,
-            'radius-bottom': 1.2, 'segments-radial': 8, color: '#1f4d36' });
+
+        for (let pass = 0; pass < 12; pass++) {
+          for (const { A, B, length } of this.links) {
+            const wa = A.held ? 0 : 1, wb = B.held ? 0 : 1;
+            if (wa + wb === 0) continue;
+            this.temp.subVectors(B.pos, A.pos);
+            const d = this.temp.length() || 0.001;
+            this.temp.multiplyScalar((d - length) / d / (wa + wb));
+            A.pos.addScaledVector(this.temp, wa);
+            B.pos.addScaledVector(this.temp, -wb);
+          }
+          for (const p of this.points) {
+            if (p.pos.y < p.radius) {
+              p.pos.y = p.radius;
+              p.prev.x += (p.pos.x - p.prev.x) * 0.1;
+              p.prev.z += (p.pos.z - p.prev.z) * 0.1;
+            }
+          }
+        }
+
+        for (const p of this.points) p.mesh.position.copy(p.pos);
+        for (const { A, B, mesh } of this.links) {
+          if (!mesh) continue;
+          mesh.position.addVectors(A.pos, B.pos).multiplyScalar(0.5);
+          this.temp.subVectors(B.pos, A.pos);
+          mesh.scale.y = this.temp.length();
+          mesh.quaternion.setFromUnitVectors(this.up, this.temp.normalize());
         }
       }
     });
 
-    AFRAME.registerComponent('target', {
+    AFRAME.registerComponent('grabber', {
       init: function () {
-        const move = () => {
-          const p = spot(4, 7);
-          this.el.setAttribute('position', `${p.x} ${random(0.8, 3)} ${p.z}`);
-        };
-        this.el.addEventListener('click', (e) => {
-          score += 1;
-          document.querySelector('#score').setAttribute('value', 'Score: ' + score);
-          beep();
-          const hand = e.detail.cursorEl && e.detail.cursorEl.components['tracked-controls'];
-          hand?.controller?.gamepad?.hapticActuators?.[0]?.pulse(0.8, 100);
-          move();
+        let held = null;
+        const man = () => document.querySelector('[stickman]').components.stickman;
+
+        this.el.addEventListener('triggerdown', () => {
+          const ray = this.el.components.raycaster.raycaster.ray;
+          let best = null, bestDistance = Infinity;
+          for (const p of man().points) {
+            const distance = ray.origin.distanceTo(p.pos);
+            const near = ray.distanceSqToPoint(p.pos) < (p.radius + 0.1) ** 2;
+            if (near && !p.held && distance < bestDistance) {
+              best = p;
+              bestDistance = distance;
+            }
+          }
+          if (best) {
+            held = best;
+            held.held = { ray, distance: bestDistance };
+          }
         });
+
+        this.el.addEventListener('triggerup', () => {
+          if (held) held.held = null;
+          held = null;
+        });
+
+        this.el.addEventListener('abuttondown', () => man().reset());
       }
     });
 
     function play() {
-      audio = audio || new AudioContext();
       document.querySelector('#play').style.display = 'none';
       document.querySelector('a-scene').enterVR();
     }
@@ -75,20 +128,15 @@
 <body>
   <button id="play" onclick="play()" style="position:fixed; z-index:10; top:40%; left:25%; width:50%; height:20%; font-size:48px;">Play in VR</button>
 
-  <a-scene cursor="rayOrigin: mouse" raycaster="objects: .target">
+  <a-scene>
     <a-sky color="#0b1030"></a-sky>
-    <a-plane rotation="-90 0 0" width="100" height="100" color="#24402f"></a-plane>
-    <a-entity world></a-entity>
+    <a-plane rotation="-90 0 0" width="60" height="60" color="#24402f"></a-plane>
+    <a-entity light="type: ambient; intensity: 1.2"></a-entity>
+    <a-entity light="type: directional; intensity: 1.5" position="1 3 1"></a-entity>
+    <a-entity stickman></a-entity>
 
-    <a-sphere class="target" target position="0 1.6 -5" radius="0.35" color="#ff5a5f"></a-sphere>
-    <a-sphere class="target" target position="4 2 -2" radius="0.35" color="#ffd166"></a-sphere>
-    <a-sphere class="target" target position="-4 1.4 2" radius="0.35" color="#4cc9f0"></a-sphere>
-
-    <a-camera>
-      <a-text id="score" value="Score: 0" align="center" position="0 -0.35 -1" width="1.5"></a-text>
-    </a-camera>
-    <a-entity laser-controls="hand: left" raycaster="objects: .target"></a-entity>
-    <a-entity laser-controls="hand: right" raycaster="objects: .target"></a-entity>
+    <a-entity laser-controls="hand: left" raycaster="objects: .none; far: 10" grabber></a-entity>
+    <a-entity laser-controls="hand: right" raycaster="objects: .none; far: 10" grabber></a-entity>
   </a-scene>
 </body>
 </html>
