@@ -1,0 +1,999 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stick man</title>
+  <script src="https://aframe.io/releases/1.8.0/aframe.min.js"></script>
+  <script>
+    window.addEventListener('error', (e) => alert(e.message + ' (line ' + e.lineno + ')'));
+
+    // Change these to tune ripping and regrowing
+    const GOO = '#650303', FLICK = 5, PULL = 0.3, WAIT = 0.8;
+    const PARENT = [1,-1,11,12,3,13,5,14,7,15,9,1,1,1,2,2,4,6,8,10];
+    const LIMBS = PARENT.map((from, to) => [from, to]).filter(([from]) => from >= 0);
+    // Thickness of the body part that ends at each joint
+    const WIDTH = [0.052,0.06,0.085,0.056,0.046,0.056,0.046,0.06,0.052,0.06,0.052,
+                   0.085,0.062,0.062,0.07,0.07,0.036,0.036,0.045,0.045];
+
+    let audio;
+    // noisy = a tearing sound, otherwise a thud or blip
+    function sound(pitch, length, noisy) {
+      const man = document.querySelector('[stickman]').components.stickman;
+      if (!audio || man.muted) return;
+      const volume = audio.createGain();
+      volume.gain.setValueAtTime(0.25, audio.currentTime);
+      volume.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + length);
+      volume.connect(audio.destination);
+      let source;
+      if (noisy) {
+        const buffer = audio.createBuffer(1, audio.sampleRate * length, audio.sampleRate);
+        buffer.getChannelData(0).forEach((v, i, data) => { data[i] = Math.random() * 2 - 1; });
+        source = audio.createBufferSource();
+        source.buffer = buffer;
+      } else {
+        source = audio.createOscillator();
+        source.frequency.value = pitch;
+      }
+      source.connect(volume);
+      source.start();
+      source.stop(audio.currentTime + length);
+    }
+
+    AFRAME.registerComponent('stickman', {
+      init: function () {
+        const T = AFRAME.THREE;
+        // x and height of each joint
+        this.start = [[0,1.77], [0,1.48], [0,0.95], [-0.32,1.18], [-0.42,0.93], [0.32,1.18], [0.42,0.93],
+                      [-0.15,0.5], [-0.18,0.08], [0.15,0.5], [0.18,0.08], [0,1.25], [-0.19,1.42], [0.19,1.42],
+                      [-0.11,0.91], [0.11,0.91], [-0.46,0.82], [0.46,0.82], [-0.2,0.046,0.13], [0.2,0.046,0.13]];
+        this.points = this.start.map((s, i) => {
+          const radius = i === 0 ? 0.17 : i === 16 || i === 17 ? 0.048 : WIDTH[i];
+          // Joint balls match the limbs, so they blend into one smooth body
+          const mesh = new T.Mesh(new T.SphereGeometry(radius, 16, 12),
+                                  new T.MeshStandardMaterial({ color: '#ffffff' }));
+          const detail = (geometry, color, x, y, z) => {
+            const part = new T.Mesh(geometry, color ? new T.MeshStandardMaterial({ color }) : mesh.material);
+            part.position.set(x, y, z);
+            mesh.add(part);
+            return part;
+          };
+          if (i === 0) {
+            for (const x of [-0.055, 0.055]) detail(new T.SphereGeometry(0.022, 8, 6), '#111111', x, 0.025, 0.158);
+            detail(new T.BoxGeometry(0.075, 0.012, 0.012), '#111111', 0, -0.06, 0.158);
+            detail(new T.SphereGeometry(0.02, 8, 6), null, 0, -0.012, 0.17);
+          }
+          if (i === 16 || i === 17) {
+            const finger = new T.CylinderGeometry(0.011, 0.011, 0.07, 6);
+            for (const x of [-0.028, -0.009, 0.01, 0.029]) detail(finger, null, x, 0.065, 0);
+            detail(finger, null, i === 16 ? 0.055 : -0.055, 0.015, 0).rotation.z = i === 16 ? -0.9 : 0.9;
+          }
+          this.el.object3D.add(mesh);
+          return { pos: new T.Vector3(), prev: new T.Vector3(), radius, mesh, held: null };
+        });
+
+        const limbs = LIMBS;
+        this.reset();
+        // The extra hidden links keep his neck, back, shoulders and hips in shape
+        this.links = limbs.concat([[0,11], [1,2], [12,13], [12,11], [13,11], [14,15]]).map(([a, b], i) => {
+          const A = this.points[a], B = this.points[b];
+          let mesh = null;
+          if (i < limbs.length) {
+            mesh = this.rod(this.el.object3D, WIDTH[b], '#ffffff');
+          }
+          return { A, B, mesh, length: A.pos.distanceTo(B.pos) };
+        });
+        this.up = new T.Vector3(0, 1, 0);
+        this.pieces = [];
+        this.drops = [];
+        this.balls = [];
+        this.gravity = 9.8;
+        this.drop = new T.SphereGeometry(0.02, 6, 4);
+        this.goo = new T.MeshStandardMaterial({ color: GOO });
+        this.points.forEach((p) => {
+          p.bone = this.rod(this.el.object3D, 0.018, '#efe6cf');
+          p.bone.visible = false;
+          p.cap = this.stump(this.el.object3D);
+        });
+        this.temp = new T.Vector3();
+
+        // Solid parts for hitboxes: each limb, plus the head
+        this.solids = limbs.concat([[0,0]]).map(([a, b]) => ({ a, b, radius: a === b ? 0.17 : WIDTH[b] }));
+        this.pairs = [];
+        this.solids.forEach((s, i) => this.solids.slice(i + 1).forEach((t) => {
+          if (s.a === t.a || s.a === t.b || s.b === t.a || s.b === t.b) return;
+          // Parts that already touch when standing are left alone
+          const at = (i) => new T.Vector3(this.start[i][0], this.start[i][1], 0);
+          let gap = Infinity;
+          for (let u = 0; u <= 1; u += 0.1) {
+            const on = at(s.a).lerp(at(s.b), u), near = new T.Vector3();
+            if (t.a === t.b) near.copy(at(t.a));
+            else new T.Line3(at(t.a), at(t.b)).closestPointToPoint(on, true, near);
+            gap = Math.min(gap, on.distanceTo(near));
+          }
+          if (gap > s.radius + t.radius) this.pairs.push([s, t]);
+        }));
+        // Joints that may never fold closer than this
+        this.folds = [[12,4,0.23], [13,6,0.23], [14,8,0.3], [15,10,0.3], [0,11,0.45]];
+
+        // Where each joint goes when crouching: x, height, forward
+        this.crouch = [[0,1.07,0.1], [0,0.8,0.05], [0,0.4,-0.1], [-0.32,0.6,0.1], [-0.35,0.36,0.22],
+                       [0.32,0.6,0.1], [0.35,0.36,0.22], [-0.2,0.35,0.22], [-0.18,0.08,0],
+                       [0.2,0.35,0.22], [0.18,0.08,0], [0,0.58,-0.02], [-0.19,0.75,0.06], [0.19,0.75,0.06],
+                       [-0.11,0.38,-0.08], [0.11,0.38,-0.08], [-0.37,0.27,0.26], [0.37,0.27,0.26],
+                       [-0.2,0.046,0.13], [0.2,0.046,0.13]];
+        this.targets = this.points.map(() => new T.Vector3());
+        this.v = [0, 1, 2, 3, 4, 5].map(() => new T.Vector3());
+      },
+
+      // Moves joints so every limb is exactly its own length: no stretching
+      rigid: function (root, links) {
+        const done = new Set([root]), queue = [root];
+        for (const from of queue) {
+          for (const { A, B, length } of links) {
+            const to = A === from ? B : B === from ? A : null;
+            if (!to || done.has(to) || to.gone) continue;
+            const d = this.temp.subVectors(to.pos, from.pos);
+            if (d.lengthSq() < 1e-8) d.set(0, -1, 0);
+            d.setLength(length);
+            if (from.pos.y + d.y < to.radius) {
+              const height = to.radius - from.pos.y;
+              const flat = Math.sqrt(Math.max(length * length - height * height, 0));
+              const now = Math.hypot(d.x, d.z);
+              if (now < 1e-4) d.set(flat, height, 0);
+              else d.set(d.x * flat / now, height, d.z * flat / now);
+            }
+            to.pos.copy(from.pos).add(d);
+            done.add(to);
+            queue.push(to);
+          }
+        }
+      },
+
+      hold: function () {
+        this.pin = this.pin ? null : [this.points[1].pos.clone(), this.points[2].pos.clone()];
+      },
+
+      punch: function (ray) {
+        let hit = false;
+        this.points.forEach((p) => {
+          const miss = Math.sqrt(ray.distanceSqToPoint(p.pos));
+          if (p.gone || miss > p.radius + 0.2) return;
+          p.prev.addScaledVector(ray.direction, -0.12 * (1 - miss / 0.4));
+          hit = true;
+        });
+        if (!hit) return;
+        sound(120, 0.15);
+        let best = null, nearest = 0.3;
+        this.points.forEach((p, i) => {
+          const miss = Math.sqrt(ray.distanceSqToPoint(p.pos));
+          if (!p.gone && miss < nearest) { best = i; nearest = miss; }
+        });
+        if (best === null) return;
+        const p = this.points[best];
+        this.squirt(p.pos, 6);
+        p.damage = (p.damage || 0) + 1;
+        if (p.damage >= 4) { p.damage = 0; this.rip(best); }
+      },
+
+      ball: function () {
+        const T = AFRAME.THREE;
+        if (this.balls.length === 3) this.el.object3D.remove(this.balls.shift().mesh);
+        const mesh = new T.Mesh(new T.SphereGeometry(0.15, 16, 12),
+                                new T.MeshStandardMaterial({ color: '#3b82c4' }));
+        const side = Math.random() < 0.5 ? -2.8 : 2.8;
+        mesh.position.set(side, 1.2, -2);
+        this.el.object3D.add(mesh);
+        this.balls.push({ mesh, speed: new T.Vector3(-side * 1.8, 2, 0) });
+      },
+
+      bounce: function (dt) {
+        for (const { mesh, speed } of this.balls) {
+          const at = mesh.position;
+          speed.y -= this.gravity * dt;
+          at.addScaledVector(speed, dt);
+          if (at.y < 0.15) { at.y = 0.15; speed.y = Math.abs(speed.y) * 0.75; speed.x *= 0.99; speed.z *= 0.99; }
+          if (Math.abs(at.x) > 2.85) speed.x = -Math.sign(at.x) * Math.abs(speed.x) * 0.8;
+          if (at.z < -4.85 || at.z > 0.85) speed.z = -speed.z * 0.8;
+          for (const p of this.points) {
+            const gap = at.distanceTo(p.pos), min = 0.15 + p.radius;
+            if (p.gone || gap >= min || gap < 1e-4) continue;
+            const away = this.v[3].subVectors(at, p.pos).divideScalar(gap);
+            const into = -speed.dot(away);
+            at.addScaledVector(away, min - gap);
+            if (into <= 0) continue;
+            speed.addScaledVector(away, into * 1.6);
+            p.prev.addScaledVector(away, into * 0.008);
+            if (into > 2) sound(160, 0.1);
+          }
+        }
+      },
+
+      // Which way the chest (or hips) is facing
+      facing: function (left, right, low, high) {
+        const P = this.points, T = AFRAME.THREE;
+        const x = new T.Vector3().subVectors(P[right].pos, P[left].pos).normalize();
+        const y = new T.Vector3().subVectors(P[high].pos, P[low].pos);
+        y.addScaledVector(x, -y.dot(x)).normalize();
+        return { x, y, z: new T.Vector3().crossVectors(x, y).normalize() };
+      },
+
+      // Elbows bend one way, knees the other, and neither twists sideways
+      limits: function () {
+        const T = AFRAME.THREE, P = this.points;
+        let chest = this.facing(12, 13, 11, 1), hips = this.facing(14, 15, 2, 11);
+        // While he's getting up or standing, go by the way he means to face
+        if (this.spot && this.rising > 0.3) {
+          const sin = Math.sin(this.spot.turn), cos = Math.cos(this.spot.turn);
+          chest = hips = { x: new T.Vector3(cos, 0, -sin), z: new T.Vector3(sin, 0, cos) };
+        }
+        const move = (p, dir, amount) => { if (!p.held) p.pos.addScaledVector(dir, amount); };
+        // shoulder or hip, elbow or knee, wrist or ankle, bend direction, side play, swing back
+        for (const [a, b, c, body, way, play, back] of [
+          [12, 3, 4, chest, -1, 0.07, 0.6], [13, 5, 6, chest, -1, 0.07, 0.6],
+          [14, 7, 8, hips, 1, 0.02, 0.35], [15, 9, 10, hips, 1, 0.02, 0.35]]) {
+          const A = P[a], B = P[b], C = P[c];
+          if (A.gone || B.gone) continue;
+          // The upper arm or thigh can't swing far behind him
+          const upper = new T.Vector3().subVectors(B.pos, A.pos);
+          const behind = -back * upper.length() - upper.dot(body.z);
+          if (behind > 0) move(B, body.z, behind * 0.5);
+          if (C.gone) continue;
+          const line = new T.Vector3().subVectors(C.pos, A.pos);
+          const t = new T.Vector3().subVectors(B.pos, A.pos).dot(line) / (line.lengthSq() || 1);
+          const off = new T.Vector3().subVectors(B.pos, A.pos).addScaledVector(line, -t);
+          const along = line.normalize();
+          const flat = (v) => v.clone().addScaledVector(along, -v.dot(along)).normalize();
+          const front = flat(body.z).multiplyScalar(way), side = flat(body.x);
+          const wrong = Math.max(-off.dot(front), 0);
+          const sideways = off.dot(side);
+          const twist = Math.sign(sideways) * Math.max(Math.abs(sideways) - play, 0);
+          const fix = front.multiplyScalar(wrong).addScaledVector(side, -twist);
+          move(B, fix, 0.6);
+          move(A, fix, -0.2);
+          move(C, fix, -0.2);
+        }
+      },
+
+      rod: function (parent, radius, color) {
+        const T = AFRAME.THREE;
+        const mesh = new T.Mesh(new T.CylinderGeometry(radius, radius, 1, 8),
+                                new T.MeshStandardMaterial({ color }));
+        parent.add(mesh);
+        return mesh;
+      },
+
+      // A torn end: ragged skin, muscle fibres, and a splintered bone with marrow
+      stump: function (parent) {
+        const T = AFRAME.THREE, group = new T.Group();
+        const part = (geometry, color, x, y, z) => {
+          const mesh = new T.Mesh(geometry, new T.MeshStandardMaterial({ color, roughness: 0.2 }));
+          mesh.position.set(x, y, z);
+          group.add(mesh);
+          return mesh;
+        };
+        part(new T.SphereGeometry(0.058, 14, 8), '#4a0303', 0, 0, 0).scale.y = 0.4;
+        for (let i = 0; i < 22; i++) {
+          const angle = i * 2.4, out = 0.018 + (i % 4) * 0.009;
+          const fibre = part(new T.ConeGeometry(0.009, 0.035 + (i % 5) * 0.012, 5),
+            ['#8f0a0a', '#6b0505', '#a81c1c'][i % 3], Math.cos(angle) * out, 0.022, Math.sin(angle) * out);
+          fibre.rotation.set(Math.sin(angle) * 0.5, 0, -Math.cos(angle) * 0.5);
+        }
+        for (let i = 0; i < 10; i++) {
+          const angle = i * 0.63;
+          part(new T.SphereGeometry(0.011, 6, 4), i % 3 ? '#c9928a' : '#d9b56a',
+               Math.cos(angle) * 0.054, 0.004, Math.sin(angle) * 0.054);
+        }
+        part(new T.CylinderGeometry(0.015, 0.018, 0.07, 8), '#e6dcc0', 0, 0.045, 0);
+        for (let i = 0; i < 4; i++) {
+          part(new T.ConeGeometry(0.007, 0.022 + i * 0.006, 4), '#e6dcc0',
+               Math.cos(i * 1.6) * 0.01, 0.085 + i * 0.002, Math.sin(i * 1.6) * 0.01);
+        }
+        part(new T.SphereGeometry(0.008, 6, 4), '#5c1a10', 0, 0.082, 0);
+        parent.add(group);
+        group.visible = false;
+        return group;
+      },
+
+      stretch: function (mesh, a, b) {
+        mesh.position.addVectors(a, b).multiplyScalar(0.5);
+        this.temp.subVectors(b, a);
+        mesh.scale.y = Math.max(this.temp.length(), 0.001);
+        mesh.quaternion.setFromUnitVectors(this.up, this.temp.normalize());
+      },
+
+      // After a head rip the body grows back from the head
+      parentOf: function (i) {
+        if (this.headRoot && i === 1) return 0;
+        if (this.headRoot && i === 0) return -1;
+        return PARENT[i];
+      },
+
+      squirt: function (at, count) {
+        const T = AFRAME.THREE;
+        for (let i = 0; i < count && this.drops.length < 250; i++) {
+          const mesh = new T.Mesh(this.drop, this.goo);
+          mesh.position.copy(at);
+          this.el.object3D.add(mesh);
+          const speed = new T.Vector3(Math.random() - 0.5, Math.random(), Math.random() - 0.5);
+          this.drops.push({ mesh, speed: speed.multiplyScalar(2.5), age: 0 });
+        }
+      },
+
+      rip: function (j) {
+        const T = AFRAME.THREE, P = this.points;
+        if (j === 1) j = 11;
+        const headOff = j === 0;
+        const under = (i) => {
+          for (let k = i; k >= 0; k = this.parentOf(k)) if (k === j) return true;
+          return false;
+        };
+        const lost = P.map((p, i) => i).filter((i) => !P[i].gone && (headOff ? i !== 0 : under(i)));
+        if (!lost.length) return;
+        const stump = headOff ? -1 : this.parentOf(j);
+        const group = new T.Group();
+        this.el.object3D.add(group);
+        const copies = {};
+        (stump < 0 ? lost : lost.concat(stump)).forEach((i) => {
+          const radius = P[i].radius;
+          const mesh = P[i].mesh.clone();
+          mesh.visible = true;
+          group.add(mesh);
+          copies[i] = { pos: P[i].pos.clone(), prev: P[i].prev.clone(), radius, mesh, held: null };
+        });
+        const links = LIMBS.filter(([a, b]) => copies[a] && copies[b] &&
+          (lost.includes(a) && lost.includes(b) || a === stump && b === j || b === stump && a === j))
+          .map(([a, b]) => ({ A: copies[a], B: copies[b], mesh: this.rod(group, WIDTH[PARENT[b] === a ? b : a], '#ffffff'),
+                              length: P[a].pos.distanceTo(P[b].pos) }));
+        const end = copies[headOff ? 1 : j], anchor = P[headOff ? 0 : stump];
+        const toward = copies[headOff ? 2 : stump];
+        const cap = this.stump(group);
+        cap.visible = true;
+        const strands = [-0.03, 0, 0.03].map((side) => ({ side, mesh: this.rod(group, 0.012, GOO) }));
+        this.pieces.push({ group, points: Object.values(copies), links, age: 0,
+                           end, anchor, toward, cap, strands, snapped: false });
+
+        for (const i of lost) {
+          // The hand that was holding it keeps holding the torn-off piece
+          const grip = P[i].held;
+          if (grip) {
+            copies[i].held = grip;
+            grip.point = copies[i];
+            grip.last = null;
+            P[i].held = null;
+          }
+          P[i].gone = true;
+          P[i].grow = i === j || (headOff && i === 1) ? -WAIT : 0;
+        }
+        if (headOff) this.headRoot = true;
+        this.squirt(P[headOff ? 0 : stump].pos, 60);
+        sound(0, 0.4, true);
+      },
+
+      // Flick a joint fast, or pull two joints apart, to rip
+      checkRips: function (dt) {
+        const held = [];
+        this.points.forEach((p, i) => {
+          if (!p.held) return;
+          const grip = p.held;
+          const now = grip.ray.at(grip.distance, this.v[0]).add(grip.offset);
+          const fast = grip.last && now.distanceTo(grip.last) / dt > FLICK;
+          grip.last = (grip.last || new AFRAME.THREE.Vector3()).copy(now);
+          if (fast || this.pin && now.distanceTo(p.pos) > PULL) this.rip(i);
+          else held.push({ i, at: grip.last });
+        });
+        if (held.length < 2 || !this.points[held[0].i].held || !this.points[held[1].i].held) return;
+        const [a, b] = held;
+        if (a.at.distanceTo(b.at) > this.points[a.i].pos.distanceTo(this.points[b.i].pos) + PULL) {
+          const depth = (i) => { let n = 0; while ((i = this.parentOf(i)) >= 0) n++; return n; };
+          this.rip(depth(a.i) > depth(b.i) ? a.i : b.i);
+        }
+      },
+
+      // Bone comes out first, then the limb grows over it, one part at a time
+      regrow: function (dt) {
+        const P = this.points;
+        P.forEach((p, i) => {
+          p.bone.visible = p.cap.visible = false;
+          if (!p.gone) return;
+          const from = this.parentOf(i), base = P[from];
+          p.pos.copy(base.pos);
+          p.prev.copy(base.pos);
+          if (base.gone) return;
+          p.grow += dt;
+          const way = this.v[4].set(this.start[i][0] - this.start[from][0],
+                                    this.start[i][1] - this.start[from][1],
+                                    (this.start[i][2] || 0) - (this.start[from][2] || 0)).normalize();
+          if (base.pos.y < 0.6) way.set(way.x, 0, -way.y);
+          if (p.grow < 0.4) {
+            p.cap.visible = true;
+            p.cap.position.copy(base.pos).addScaledVector(way, base.radius * 0.6);
+            p.cap.quaternion.setFromUnitVectors(this.up, way);
+          }
+          if (p.grow < 0) {
+            if (Math.random() < 0.15) this.squirt(base.pos, 1);
+            return;
+          }
+          const x = this.start[i][0] - this.start[from][0], y = this.start[i][1] - this.start[from][1];
+          const length = Math.hypot(x, y);
+          const flat = base.pos.y < 0.6;
+          const dir = this.v[1].set(x, flat ? 0 : y, flat ? -y : 0).normalize();
+          const clamp = (n) => Math.min(Math.max(n, 0), 1);
+          const end = this.v[2].copy(base.pos).addScaledVector(dir, length * clamp(p.grow / 0.4));
+          end.y = Math.max(end.y, 0.03);
+          p.bone.visible = true;
+          this.stretch(p.bone, base.pos, end);
+          p.pos.addScaledVector(dir, length * clamp((p.grow - 0.4) / 0.6));
+          p.pos.y = Math.max(p.pos.y, p.radius);
+          p.prev.copy(p.pos);
+          if (p.grow >= 1) p.gone = false;
+        });
+        if (this.headRoot && !P.some((p) => p.gone)) this.headRoot = false;
+      },
+
+      // Torn-off pieces and goo fall, then disappear
+      debris: function (dt) {
+        this.pieces = this.pieces.filter((piece) => {
+          if (!piece.points.some((p) => p.held)) piece.age += dt;
+          if (piece.age > 5) { this.el.object3D.remove(piece.group); return false; }
+          for (const p of piece.points) {
+            if (p.held) {
+              p.prev.copy(p.pos);
+              p.held.ray.at(p.held.distance, p.pos).add(p.held.offset);
+            } else {
+              this.temp.subVectors(p.pos, p.prev).multiplyScalar(0.99);
+              p.prev.copy(p.pos);
+              p.pos.add(this.temp);
+              p.pos.y -= this.gravity * dt * dt;
+            }
+          }
+          for (let pass = 0; pass < 8; pass++) {
+            for (const { A, B, length } of piece.links) {
+              const wa = A.held ? 0 : 1, wb = B.held ? 0 : 1;
+              if (wa + wb === 0) continue;
+              this.temp.subVectors(B.pos, A.pos);
+              const d = this.temp.length() || 0.001;
+              this.temp.multiplyScalar((d - length) / d / (wa + wb));
+              A.pos.addScaledVector(this.temp, wa);
+              B.pos.addScaledVector(this.temp, -wb);
+            }
+            for (const p of piece.points) {
+              if (p.pos.y >= p.radius) continue;
+              p.pos.y = p.radius;
+              p.prev.x += (p.pos.x - p.prev.x) * 0.1;
+              p.prev.z += (p.pos.z - p.prev.z) * 0.1;
+            }
+          }
+          this.rigid(piece.points.find((p) => p.held) || piece.points[0], piece.links);
+          for (const p of piece.points) p.mesh.position.copy(p.pos);
+          const { end, anchor, toward, cap } = piece;
+          if (end && toward) {
+            cap.position.copy(end.pos);
+            cap.quaternion.setFromUnitVectors(this.up, this.temp.subVectors(toward.pos, end.pos).normalize());
+          }
+          // Stretchy strands hang on until the piece gets too far away
+          const apart = end.pos.distanceTo(anchor.pos);
+          if (apart > 0.55) piece.snapped = true;
+          for (const { side, mesh } of piece.strands) {
+            mesh.visible = !piece.snapped;
+            const from = this.v[4].copy(anchor.pos), to = this.v[5].copy(end.pos);
+            from.x += side; to.x -= side;
+            this.stretch(mesh, from, to);
+            mesh.scale.x = mesh.scale.z = Math.max(1 - apart / 0.6, 0.15);
+          }
+          for (const { A, B, mesh } of piece.links) this.stretch(mesh, A.pos, B.pos);
+          return true;
+        });
+        this.drops = this.drops.filter((drop) => {
+          drop.age += dt;
+          if (drop.age > 4) { this.el.object3D.remove(drop.mesh); return false; }
+          if (drop.mesh.position.y > 0.006) {
+            drop.speed.y -= this.gravity * dt;
+            drop.mesh.position.addScaledVector(drop.speed, dt);
+          } else {
+            drop.mesh.position.y = 0.005;
+            drop.mesh.scale.set(3.5, 0.15, 3.5);
+          }
+          return true;
+        });
+      },
+
+      // He only falls if a leg is grabbed or both feet are lifted off the ground
+      think: function (dt) {
+        const P = this.points;
+        const holding = P.some((p) => p.held);
+        const legHeld = [7, 8, 9, 10, 14, 15, 18, 19].some((i) => P[i].held);
+        const noLeg = [0, 1, 2, 11].some((i) => P[i].gone) ||
+          ![[14, 7, 8], [15, 9, 10]].some((leg) => leg.every((i) => !P[i].gone));
+        const lifted = holding && Math.min(...[8, 10].filter((i) => !P[i].gone).map((i) => P[i].pos.y)) > 0.25;
+        if (noLeg || legHeld || lifted) {
+          this.fallen = true;
+          this.rest = this.rising = 0;
+          this.spot = null;
+          return 0;
+        }
+        const hip = P[2].pos;
+        if (this.fallen && !this.spot) {
+          // Still on the ground: wait until he has been let go for a moment
+          if (holding) this.rest = 0;
+          else this.rest += dt;
+          if (this.rest < 1) return 0;
+        }
+
+        if (!this.spot) {
+          const camera = this.el.sceneEl && this.el.sceneEl.camera;
+          const eye = this.v[0].set(0, 1.6, 0);
+          if (camera) camera.getWorldPosition(eye);
+          const want = Math.atan2(eye.x - hip.x, eye.z - hip.z);
+          // Get up facing the way he's lying, then turn round to face you
+          const across = new AFRAME.THREE.Vector3().subVectors(P[13].pos, P[12].pos).add(P[15].pos).sub(P[14].pos);
+          const lying = this.fallen ? Math.atan2(-across.z, across.x) : want;
+          this.spot = { x: hip.x, z: hip.z, turn: lying, want };
+        } else if (holding) {
+          // Pulled by the arms or body, he stays upright and comes along
+          this.spot.x += (hip.x - this.spot.x) * 0.2;
+          this.spot.z += (hip.z - this.spot.z) * 0.2;
+        }
+        this.rising += dt;
+        if (this.rising >= 2.5) this.fallen = false;
+        const up = Math.min(Math.max((this.rising - 1) / 1.5, 0), 1);
+        if (this.rising > 1.5) {
+          const rest = Math.atan2(Math.sin(this.spot.want - this.spot.turn), Math.cos(this.spot.want - this.spot.turn));
+          this.spot.turn += Math.min(Math.max(rest, -dt * 1.5), dt * 1.5);
+        }
+        const { x, z, turn } = this.spot, sin = Math.sin(turn), cos = Math.cos(turn);
+        this.targets.forEach((target, i) => {
+          const c = this.crouch[i], s = this.start[i];
+          const side = c[0] + (s[0] - c[0]) * up;
+          const height = c[1] + (s[1] - c[1]) * up;
+          const front = c[2] * (1 - up) + (s[2] || 0) * up;
+          target.set(x + side * cos + front * sin, height, z - side * sin + front * cos);
+        });
+        return Math.min(this.rising, 1);
+      },
+
+      // Pushes two body parts apart if they overlap
+      separate: function (s, t) {
+        const P = this.points, [d1, d2, r, c1, c2, n] = this.v;
+        const a = P[s.a], b = P[s.b], c = P[t.a], d = P[t.b];
+        d1.subVectors(b.pos, a.pos);
+        d2.subVectors(d.pos, c.pos);
+        r.subVectors(a.pos, c.pos);
+        const clamp = (x) => Math.min(Math.max(x, 0), 1);
+        const A = d1.lengthSq(), E = d2.lengthSq(), F = d2.dot(r), C = d1.dot(r), B = d1.dot(d2);
+        let u = 0, w = 0;
+        if (A < 1e-8) w = E < 1e-8 ? 0 : clamp(F / E);
+        else if (E < 1e-8) u = clamp(-C / A);
+        else {
+          const den = A * E - B * B;
+          u = den > 1e-8 ? clamp((B * F - C * E) / den) : 0;
+          w = (B * u + F) / E;
+          if (w < 0) { w = 0; u = clamp(-C / A); }
+          else if (w > 1) { w = 1; u = clamp((B - C) / A); }
+        }
+        c1.copy(a.pos).addScaledVector(d1, u);
+        c2.copy(c.pos).addScaledVector(d2, w);
+        n.subVectors(c1, c2);
+        let gap = n.length();
+        const overlap = s.radius + t.radius - gap;
+        if (overlap <= 0) return;
+        if (gap < 1e-5) { n.set(0, 0, 1); gap = 1; }
+        n.multiplyScalar(overlap * 0.5 / gap);
+        const push = (p, amount) => { if (!p.held) p.pos.addScaledVector(n, amount); };
+        push(a, 1 - u);
+        push(b, u);
+        push(c, w - 1);
+        push(d, -w);
+      },
+
+      reset: function () {
+        this.points.forEach((p, i) => {
+          p.pos.set(this.start[i][0], this.start[i][1], -2 + (this.start[i][2] || 0));
+          p.prev.copy(p.pos);
+        });
+        this.points.forEach((p) => { p.gone = false; p.held = null; });
+        (this.pieces || []).forEach((piece) => {
+          piece.points.forEach((p) => { p.held = null; });
+          this.el.object3D.remove(piece.group);
+        });
+        this.pieces = [];
+        this.headRoot = false;
+        this.pin = null;
+        this.points.forEach((p) => { p.damage = 0; });
+        (this.balls || []).forEach((ball) => this.el.object3D.remove(ball.mesh));
+        this.balls = [];
+        // He starts out on his feet
+        this.fallen = false;
+        this.rest = 0;
+        this.rising = 3;
+        this.spot = null;
+      },
+
+      tick: function (time, delta) {
+        const dt = Math.min(delta, 33) / 1000 * (this.slow ? 0.3 : 1);
+        this.checkRips(dt);
+        const strength = this.think(dt);
+        for (const [i, p] of this.points.entries()) {
+          if (p.gone) continue;
+          if (p.held) {
+            p.prev.copy(p.pos);
+            p.held.ray.at(p.held.distance, p.pos).add(p.held.offset);
+            p.pos.y = Math.max(p.pos.y, p.radius);
+            continue;
+          }
+          this.temp.subVectors(p.pos, p.prev).multiplyScalar(0.99 - 0.15 * strength);
+          p.prev.copy(p.pos);
+          p.pos.add(this.temp);
+          p.pos.y -= this.gravity * dt * dt * (1 - strength);
+          if (strength > 0) {
+            this.temp.subVectors(this.targets[i], p.pos).multiplyScalar(0.08 * strength);
+            p.pos.add(this.temp);
+            p.prev.addScaledVector(this.temp, 0.8);
+          }
+        }
+
+        for (let pass = 0; pass < 12; pass++) {
+          for (const { A, B, length } of this.links) {
+            if (A.gone || B.gone) continue;
+            const wa = A.held ? 0 : 1, wb = B.held ? 0 : 1;
+            if (wa + wb === 0) continue;
+            this.temp.subVectors(B.pos, A.pos);
+            const d = this.temp.length() || 0.001;
+            this.temp.multiplyScalar((d - length) / d / (wa + wb));
+            A.pos.addScaledVector(this.temp, wa);
+            B.pos.addScaledVector(this.temp, -wb);
+          }
+          // If he's tangled and can't finish standing, let the limbs slip past to sort out
+          const tangled = this.spot && this.rising > 4 && this.points[0].pos.distanceTo(this.targets[0]) > 0.12;
+          if (!tangled) this.limits();
+          for (const [a, b, min] of this.folds) {
+            const A = this.points[a], B = this.points[b];
+            if (A.gone || B.gone) continue;
+            this.temp.subVectors(B.pos, A.pos);
+            const d = this.temp.length() || 0.001;
+            if (d >= min) continue;
+            this.temp.multiplyScalar((min - d) / d * 0.5);
+            if (!A.held) A.pos.sub(this.temp);
+            if (!B.held) B.pos.add(this.temp);
+          }
+          for (const [s, t] of tangled ? [] : this.pairs) {
+            if ([s.a, s.b, t.a, t.b].some((i) => this.points[i].gone)) continue;
+            this.separate(s, t);
+          }
+          for (const p of this.points) {
+            if (p.pos.y < p.radius) {
+              p.pos.y = p.radius;
+              p.prev.x += (p.pos.x - p.prev.x) * 0.1;
+              p.prev.z += (p.pos.z - p.prev.z) * 0.1;
+            }
+          }
+        }
+
+        const P = this.points;
+        for (const p of P) {
+          p.pos.x = Math.min(Math.max(p.pos.x, -3), 3);
+          p.pos.z = Math.min(Math.max(p.pos.z, -5), 1);
+        }
+        if (this.pin) [1, 2].forEach((i, k) => { if (!P[i].gone) P[i].pos.copy(this.pin[k]); });
+        const root = this.pin ? (P[2].gone ? P[1] : P[2]) :
+          P.find((p) => p.held && !p.gone) || (P[2].gone ? P[0] : P[2]);
+        this.rigid(root, this.links.filter((link) => link.mesh));
+        this.bounce(dt);
+        this.regrow(dt);
+        this.debris(dt);
+        for (const p of this.points) {
+          p.mesh.position.copy(p.pos);
+          p.mesh.visible = !p.gone || p.grow > 0.4;
+        }
+        // The face looks wherever his chest does
+        if (!P[12].gone && !P[13].gone && !P[11].gone) {
+          const body = this.facing(12, 13, 11, 1);
+          const up = this.temp.subVectors(P[0].pos, P[1].pos).normalize();
+          const front = body.z.addScaledVector(up, -body.z.dot(up)).normalize();
+          const side = body.x.crossVectors(up, front);
+          P[0].mesh.quaternion.setFromRotationMatrix(new AFRAME.THREE.Matrix4().makeBasis(side, up, front));
+        }
+        // Point hands and feet the same way as the limb they're on
+        for (const i of [16, 17]) {
+          this.temp.subVectors(P[i].pos, P[PARENT[i]].pos).normalize();
+          P[i].mesh.quaternion.setFromUnitVectors(this.up, this.temp);
+        }
+        for (const { A, B, mesh } of this.links) {
+          if (!mesh) continue;
+          mesh.visible = (!A.gone || A.grow > 0.4) && (!B.gone || B.grow > 0.4);
+          mesh.position.addVectors(A.pos, B.pos).multiplyScalar(0.5);
+          this.temp.subVectors(B.pos, A.pos);
+          mesh.scale.y = this.temp.length();
+          mesh.quaternion.setFromUnitVectors(this.up, this.temp.normalize());
+        }
+      }
+    });
+
+    // Floating buttons: aim and pull the trigger
+    AFRAME.registerComponent('menu', {
+      init: function () {
+        const man = () => document.querySelector('[stickman]').components.stickman;
+        const items = [
+          ['Punch', (m) => (m.punching = !m.punching)],
+          ['Lasers', (m) => (m.lasers = !m.lasers)],
+          ['Hold', (m) => { m.hold(); return !!m.pin; }],
+          ['Ball', (m) => { m.ball(); }],
+          ['Slow', (m) => (m.slow = !m.slow)],
+          ['Low gravity', (m) => (m.gravity = m.gravity > 5 ? 2.5 : 9.8) < 5],
+          ['Sound off', (m) => (m.muted = !m.muted)],
+          ['Reset', (m) => {
+            m.reset();
+            this.el.querySelectorAll('[data-hold]').forEach((b) => b.setAttribute('color', '#242936'));
+          }]
+        ];
+        items.forEach(([label, press], i) => {
+          const button = document.createElement('a-plane');
+          button.setAttribute('class', 'button');
+          button.setAttribute('width', 0.5);
+          button.setAttribute('height', 0.13);
+          button.setAttribute('color', '#242936');
+          button.setAttribute('position', `0 ${-i * 0.15} 0`);
+          button.setAttribute('text', `value: ${label}; align: center; width: 1.4`);
+          if (label === 'Hold') button.setAttribute('data-hold', '');
+          button.press = () => {
+            const on = press(man());
+            button.setAttribute('color', on ? '#3a7d44' : '#242936');
+            sound(600, 0.05);
+          };
+          this.el.appendChild(button);
+        });
+      }
+    });
+
+    // Blocky hands where your controllers are
+    AFRAME.registerComponent('cube-hand', {
+      schema: { side: { default: 'right' } },
+      init: function () {
+        const T = AFRAME.THREE;
+        const box = new T.BoxGeometry(1, 1, 1);
+        const skin = new T.MeshStandardMaterial({ color: '#4cc9f0' });
+        this.group = new T.Group();
+        const cube = (parent, w, h, d, x, y, z) => {
+          const mesh = new T.Mesh(box, skin);
+          mesh.scale.set(w, h, d);
+          mesh.position.set(x, y, z);
+          parent.add(mesh);
+        };
+        // A finger is two cubes that each hinge at a knuckle
+        const finger = (x, y, z, width, length) => {
+          const base = new T.Group(), tip = new T.Group();
+          base.position.set(x, y, z);
+          tip.position.set(0, 0, -length);
+          cube(base, width, 0.02, length, 0, 0, -length / 2);
+          cube(tip, width * 0.9, 0.018, length * 0.85, 0, 0, -length * 0.42);
+          base.add(tip);
+          this.group.add(base);
+          return { base, tip, bend: 0 };
+        };
+        const flip = this.data.side === 'left' ? -1 : 1;
+        cube(this.group, 0.082, 0.028, 0.075, 0, 0.022, 0.018);   // palm
+        cube(this.group, 0.055, 0.035, 0.06, 0, 0.022, 0.085);    // wrist
+        const [index, middle, ring, pinky] = [-0.031, -0.01, 0.011, 0.031]
+          .map((x) => finger(x * flip, 0.022, -0.02, 0.018, 0.038));
+        const thumb = finger(-0.042 * flip, 0.018, 0.03, 0.022, 0.038);
+        // The thumb sticks out until it rests on a button or the joystick
+        const aim = (x, y, z) => new T.Quaternion().setFromUnitVectors(
+          new T.Vector3(0, 0, -1), new T.Vector3(x, y, z).normalize());
+        this.thumbOut = aim(-flip, 0, -0.3);
+        this.thumbDown = aim(0.15 * flip, -0.6, -0.8);
+        this.thumbOn = new Set();
+        // Grip curls three fingers, trigger the index, X or A the thumb
+        this.pressed = { grip: false, trigger: false, thumb: false };
+        this.fingers = [[index, 'trigger'], [middle, 'grip'], [ring, 'grip'], [pinky, 'grip'], [thumb, 'thumb']];
+        const buttons = flip < 0 ? ['xbutton', 'ybutton'] : ['abutton', 'bbutton'];
+        // The controller senses touch, so the thumb drops before you even press
+        buttons.concat('thumbstick', 'surface').forEach((name) => {
+          for (const [start, end] of [['touchstart', 'touchend'], ['down', 'up']]) {
+            this.el.addEventListener(name + start, () => { this.thumbOn.add(name + start); });
+            this.el.addEventListener(name + end, () => { this.thumbOn.delete(name + start); });
+          }
+        });
+        [['grip', 'grip'], ['trigger', 'trigger']].forEach(([name, key]) => {
+          this.el.addEventListener(name + 'down', () => { this.pressed[key] = true; });
+          this.el.addEventListener(name + 'up', () => { this.pressed[key] = false; });
+        });
+        // Line the hand up with the way the controller points, thumb on top
+        this.group.rotation.set(-0.67, 0, -Math.PI / 2 * flip);
+        this.el.object3D.add(this.group);
+        this.at = new T.Vector3();
+        this.last = null;
+        this.poked = null;
+        this.cooldown = 0;
+      },
+
+      tick: function (time, delta) {
+        const man = document.querySelector('[stickman]').components.stickman;
+        this.group.visible = !man.lasers;
+        const line = this.el.components.raycaster;
+        if (line && line.data.showLine !== !!man.lasers) this.el.setAttribute('raycaster', 'showLine', !!man.lasers);
+        // Hide the controller model while the cube hand is showing
+        const model = this.el.getObject3D('mesh');
+        if (model) model.visible = !!man.lasers;
+        if (man.lasers) { this.last = null; return; }
+
+        const dt = Math.min(delta, 33) / 1000;
+        this.pressed.thumb = this.thumbOn.size > 0;
+        for (const [finger, key] of this.fingers) {
+          finger.bend += ((this.pressed[key] ? 1 : 0) - finger.bend) * Math.min(dt * 18, 1);
+          if (key === 'thumb') {
+            finger.base.quaternion.slerpQuaternions(this.thumbOut, this.thumbDown, finger.bend);
+            finger.tip.rotation.x = -0.4 * finger.bend;
+            continue;
+          }
+          finger.base.rotation.x = -0.1 - finger.bend * 1.5;
+          finger.tip.rotation.x = -0.15 - finger.bend * 1.5;
+        }
+        const at = this.el.object3D.getWorldPosition(this.at);
+        // Touch a button to press it
+        let touched = null;
+        for (const button of document.querySelectorAll('.button')) {
+          const local = button.object3D.worldToLocal(at.clone());
+          if (Math.abs(local.x) < 0.25 && Math.abs(local.y) < 0.065 && Math.abs(local.z) < 0.05) touched = button;
+        }
+        if (touched && touched !== this.poked) touched.press();
+        this.poked = touched;
+
+        // Hands are solid: nudge him, or swing fast to punch
+        this.cooldown -= dt;
+        const speed = this.last ? at.distanceTo(this.last) / dt : 0;
+        const grabber = this.el.components.grabber;
+        if (grabber && !grabber.holding()) {
+          for (const p of man.points) {
+            const d = p.pos.distanceTo(at), min = p.radius + 0.05;
+            if (p.gone || p.held || d >= min || d < 1e-4) continue;
+            const dir = p.pos.clone().sub(at).normalize();
+            if (speed > 1.8 && this.cooldown <= 0) {
+              man.punch(new AFRAME.THREE.Ray(at.clone(), dir));
+              this.cooldown = 0.4;
+            }
+            p.pos.addScaledVector(dir, min - d);
+          }
+        }
+        (this.last || (this.last = new AFRAME.THREE.Vector3())).copy(at);
+      }
+    });
+
+    // Walk with the joystick of a hand that isn't holding him
+    AFRAME.registerComponent('mover', {
+      init: function () { this.forward = new AFRAME.THREE.Vector3(); },
+      tick: function (time, delta) {
+        const camera = this.el.sceneEl.camera;
+        if (!camera) return;
+        camera.getWorldDirection(this.forward);
+        this.forward.y = 0;
+        this.forward.normalize();
+        const at = this.el.object3D.position, step = 1.5 * Math.min(delta, 33) / 1000;
+        for (const el of this.el.querySelectorAll('[grabber]')) {
+          const g = el.components.grabber;
+          if (!g || g.holding() || Math.hypot(g.x, g.y) < 0.15) continue;
+          // Right joystick goes up and down, left joystick walks
+          if (el.components['cube-hand'].data.side === 'right') {
+            if (Math.abs(g.y) > 0.15) at.y -= g.y * step;
+            continue;
+          }
+          at.x += (-this.forward.z * g.x - this.forward.x * g.y) * step;
+          at.z += (this.forward.x * g.x - this.forward.z * g.y) * step;
+        }
+        at.y = Math.min(Math.max(at.y, -1), 2.5);
+        at.x = Math.min(Math.max(at.x, -2.7), 2.7);
+        at.z = Math.min(Math.max(at.z, -4.7), 0.7);
+      }
+    });
+
+    AFRAME.registerComponent('grabber', {
+      init: function () {
+        let held = null;
+        let stick = 0;
+        const step = new AFRAME.THREE.Vector3();
+        const man = () => document.querySelector('[stickman]').components.stickman;
+
+        // Cube hands grab whatever joint they are touching
+        const grabByHand = () => {
+          const T = AFRAME.THREE;
+          const at = this.el.object3D.getWorldPosition(new T.Vector3());
+          let best = null, nearest = 0.2;
+          for (const p of man().points) {
+            const d = at.distanceTo(p.pos);
+            if (!p.gone && !p.held && d < nearest) { best = p; nearest = d; }
+          }
+          if (!best) return;
+          const ray = { direction: new T.Vector3(0, 0, -1),
+                        at: (d, out) => this.el.object3D.getWorldPosition(out) };
+          held = { ray, distance: 0, offset: new T.Vector3(), point: best, byHand: true };
+          best.held = held;
+        };
+
+        this.el.addEventListener('triggerdown', () => {
+          if (held && held.point.held) return;
+          if (!man().lasers) { grabByHand(); return; }
+          const ray = this.el.components.raycaster.raycaster.ray;
+          const aim = new AFRAME.THREE.Raycaster(ray.origin, ray.direction);
+          for (const button of document.querySelectorAll('.button')) {
+            if (aim.intersectObject(button.object3D, true).length) { button.press(); return; }
+          }
+          if (man().punching) { man().punch(ray); return; }
+          let best = null, bestDistance = 0, bestMiss = Infinity;
+          for (const p of man().points) {
+            const distance = ray.origin.distanceTo(p.pos);
+            const near = ray.distanceSqToPoint(p.pos) < (p.radius + 0.1) ** 2;
+            const miss = ray.distanceSqToPoint(p.pos);
+            if (near && !p.held && !p.gone && miss < bestMiss) {
+              best = p;
+              bestDistance = distance;
+              bestMiss = miss;
+            }
+          }
+          if (best) {
+            held = { ray, distance: bestDistance, offset: new AFRAME.THREE.Vector3(), point: best };
+            best.held = held;
+          }
+        });
+
+        this.el.addEventListener('gripdown', () => {
+          if (!man().lasers && !(held && held.point.held)) grabByHand();
+        });
+        this.el.addEventListener('gripup', () => {
+          if (!held || !held.byHand) return;
+          held.point.held = null;
+          held = null;
+        });
+
+        this.el.addEventListener('triggerup', () => {
+          if (held) held.point.held = null;
+          held = null;
+        });
+
+
+        // Joystick forward or back moves him away from you or toward you, at the same height
+        this.x = this.y = 0;
+        this.holding = () => !!(held && held.point.held);
+        this.el.addEventListener('thumbstickmoved', (e) => {
+          stick = this.y = e.detail.y;
+          this.x = e.detail.x || 0;
+        });
+        this.move = (dt) => {
+          if (!held || !held.point.held || Math.abs(stick) < 0.15) return;
+          const { ray, offset } = held;
+          if (held.byHand && this.el.sceneEl.camera) this.el.sceneEl.camera.getWorldDirection(ray.direction);
+          step.set(ray.direction.x, 0, ray.direction.z).normalize();
+          offset.addScaledVector(step, -stick * 1.5 * dt).clampLength(0, 10);
+        };
+      },
+
+      tick: function (time, delta) {
+        this.move(Math.min(delta, 33) / 1000);
+      }
+    });
+
+    function play() {
+      audio = audio || new AudioContext();
+      document.querySelector('#play').style.display = 'none';
+      document.querySelector('a-scene').enterVR();
+    }
+  </script>
+</head>
+<body>
+  <button id="play" onclick="play()" style="position:fixed; z-index:10; top:40%; left:25%; width:50%; height:20%; font-size:48px;">Play Stick Man 12</button>
+
+  <a-scene>
+    <a-sky color="#0b1030"></a-sky>
+    <a-plane rotation="-90 0 0" width="60" height="60" color="#24402f"></a-plane>
+    <a-entity light="type: ambient; intensity: 1.2"></a-entity>
+    <a-entity light="type: directional; intensity: 1.5" position="1 3 1"></a-entity>
+    <a-entity stickman></a-entity>
+    <a-box position="0 1.5 -2" width="6" height="3" depth="6" material="shader: flat; wireframe: true; color: #7a86b8"></a-box>
+
+    <a-entity id="rig" mover>
+      <a-camera position="0 1.6 0"></a-camera>
+      <a-entity menu position="-0.6 1.45 -0.55" rotation="0 45 0"></a-entity>
+      <a-entity laser-controls="hand: left" raycaster="objects: .none; far: 10" grabber cube-hand="side: left"></a-entity>
+      <a-entity laser-controls="hand: right" raycaster="objects: .none; far: 10" grabber cube-hand="side: right"></a-entity>
+    </a-entity>
+  </a-scene>
+</body>
+</html>
